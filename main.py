@@ -13,7 +13,7 @@ from pyrogram import Client, filters, enums
 from pyrogram.types import Message
 from pymongo import MongoClient
 from g4f.client import Client as G4FClient
-from g4f.Provider import PollinationsAI, DDG, Blackbox
+import g4f.Provider as g4f_providers
 
 # लोकल टेस्टिंग के लिए .env फाइल लोड करें
 load_dotenv()
@@ -37,8 +37,18 @@ if not all([API_ID, API_HASH, BOT_TOKEN, MONGO_URL, OWNER_ID]):
 app = Client("g4f_mongo_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
 ai_client = G4FClient()
 
-# फ्री प्रोवाइडर्स की लिस्ट (एक फेल हो तो दूसरा अपने आप काम करेगा)
-FREE_PROVIDERS = [PollinationsAI, DDG, Blackbox]
+# आपके इंस्टॉल किए गए g4f वर्ज़न के हिसाब से मौजूद फ्री प्रोवाइडर्स अपने आप लोड करें
+CANDIDATE_PROVIDERS = [
+    "PollinationsAI", "DDG", "Blackbox", "DuckDuckGo",
+    "DeepInfra", "HuggingChat", "ChatgptFree", "Liaobots",
+    "FreeGpt", "Koala", "Pizzagpt"
+]
+
+FREE_PROVIDERS = [
+    getattr(g4f_providers, name)
+    for name in CANDIDATE_PROVIDERS
+    if hasattr(g4f_providers, name)
+]
 
 # MongoDB कनेक्शन
 mongo_client = MongoClient(MONGO_URL)
@@ -100,6 +110,19 @@ def ask_free_ai(messages):
         except Exception as e:
             last_error = e
             continue
+
+    # आखिरी कोशिश: बिना किसी खास प्रोवाइडर के डिफ़ॉल्ट कॉल
+    try:
+        response = ai_client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=messages
+        )
+        content = response.choices[0].message.content
+        if content and content.strip():
+            return content.strip()
+    except Exception as e:
+        last_error = e
+
     raise last_error or RuntimeError("सभी फ्री प्रोवाइडर अभी व्यस्त हैं।")
 
 
@@ -139,7 +162,7 @@ def get_user_history(user_id: int, is_owner: bool):
 def save_message(user_id: int, role: str, content: str):
     chats_col.update_one(
         {"user_id": user_id},
-        {"$push": {"messages": {"role": role, "content": content}}},
+        {"\$push": {"messages": {"role": role, "content": content}}},
         upsert=True
     )
 
@@ -162,8 +185,8 @@ def record_and_learn(norm_question: str, answer: str):
     faq_col.update_one(
         {"question": norm_question},
         {
-            "$inc": {"count": 1},
-            "$set": {"answer": answer}
+            "\$inc": {"count": 1},
+            "\$set": {"answer": answer}
         },
         upsert=True
     )
@@ -217,72 +240,4 @@ async def stats_cmd(client: Client, message: Message):
         return await message.reply_text("❌ यह कमांड सिर्फ मेरे Owner के लिए है!")
 
     total_users = chats_col.count_documents({})
-    learned_count = faq_col.count_documents({"count": {"$gte": MIN_COUNT_TO_LEARN}})
-    await message.reply_text(
-        f"📊 **बोट स्टेटस:**\n"
-        f"• कुल यूज़र्स (MongoDB): `{total_users}`\n"
-        f"• सीखे हुए पक्के जवाब: `{learned_count}`"
-    )
-
-
-# प्राइवेट और ग्रुप दोनों के हर सिंगल मैसेज पर जवाब देने के लिए
-@app.on_message(filters.text & (filters.private | filters.group) & ~filters.command(["start", "clear", "clearcache", "stats"]))
-async def chat_handler(client: Client, message: Message):
-    if not message.from_user:
-        return
-
-    user_id = message.from_user.id
-    user_text = message.text.strip()
-    is_owner = (user_id == OWNER_ID)
-
-    # अगर ग्रुप में किसी ने @bot_username लिखा हो, तो उसे मैसेज से हटा दें
-    if message.chat.type in [enums.ChatType.GROUP, enums.ChatType.SUPERGROUP]:
-        bot_info = await client.get_me()
-        bot_username = (bot_info.username or "").lower()
-        if bot_username:
-            user_text = re.sub(rf"@{re.escape(bot_username)}", "", user_text, flags=re.IGNORECASE).strip()
-        if not user_text:
-            user_text = "hi"
-
-    norm_q = normalize_text(user_text)
-
-    # 1. पहले चेक करें कि क्या बोट को यह सवाल पहले से याद है?
-    cached_reply = get_learned_answer(norm_q, is_owner)
-    if cached_reply:
-        await client.send_chat_action(message.chat.id, enums.ChatAction.TYPING)
-        await asyncio.sleep(0.5)
-        faq_col.update_one({"question": norm_q}, {"$inc": {"count": 1}})
-        save_message(user_id, "user", user_text)
-        save_message(user_id, "assistant", cached_reply)
-        return await message.reply_text(cached_reply, quote=True)
-
-    # 2. अगर याद नहीं है, तो लगातार typing... दिखाएँ और एक ही सिंगल जवाब भेजें
-    stop_typing = asyncio.Event()
-    typing_task = asyncio.create_task(keep_typing(client, message.chat.id, stop_typing))
-
-    try:
-        messages = get_user_history(user_id, is_owner)
-        messages.append({"role": "user", "content": user_text})
-
-        bot_reply = await asyncio.to_thread(ask_free_ai, messages)
-
-        save_message(user_id, "user", user_text)
-        save_message(user_id, "assistant", bot_reply)
-
-        if not is_owner:
-            record_and_learn(norm_q, bot_reply)
-
-        await message.reply_text(bot_reply, quote=True)
-
-    except Exception as e:
-        await message.reply_text(f"⚠️ माफ़ करना, अभी सर्वर व्यस्त है।\n`Error: {str(e)}`", quote=True)
-
-    finally:
-        stop_typing.set()
-        typing_task.cancel()
-
-
-if __name__ == "__main__":
-    threading.Thread(target=start_health_server, daemon=True).start()
-    print(f"{BOT_NAME} बोट पोर्ट {PORT} पर चालू हो गया है...")
-    app.run()
+    learned_count = faq_col.count_documents
