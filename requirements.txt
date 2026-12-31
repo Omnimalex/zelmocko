@@ -2,3 +2,4 @@ pyrogram
 tgcrypto
 g4f
 pymongo
+python-dotenv
