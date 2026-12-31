@@ -240,4 +240,58 @@ async def stats_cmd(client: Client, message: Message):
         return await message.reply_text("❌ यह कमांड सिर्फ मेरे Owner के लिए है!")
 
     total_users = chats_col.count_documents({})
-    learned_count = faq_col.count_documents
+    learned_count = faq_col.count_documents({"count": {"\$gte": MIN_COUNT_TO_LEARN}})
+    await message.reply_text(
+        f"📊 **बोट स्टेटस:**\n"
+        f"• कुल यूज़र्स (MongoDB): `{total_users}`\n"
+        f"• सीखे हुए पक्के जवाब: `{learned_count}`\n"
+        f"• लोड किए गए फ्री प्रोवाइडर्स: `{len(FREE_PROVIDERS)}`"
+    )
+
+
+# प्राइवेट और ग्रुप दोनों के हर सिंगल मैसेज पर जवाब देने के लिए
+@app.on_message(filters.text & (filters.private | filters.group) & ~filters.command(["start", "clear", "clearcache", "stats"]))
+async def chat_handler(client: Client, message: Message):
+    if not message.from_user:
+        return
+
+    user_id = message.from_user.id
+    user_text = message.text.strip()
+    is_owner = (user_id == OWNER_ID)
+
+    # अगर ग्रुप में किसी ने @bot_username लिखा हो, तो उसे मैसेज से हटा दें
+    if message.chat.type in [enums.ChatType.GROUP, enums.ChatType.SUPERGROUP]:
+        bot_info = await client.get_me()
+        bot_username = (bot_info.username or "").lower()
+        if bot_username:
+            user_text = re.sub(rf"@{re.escape(bot_username)}", "", user_text, flags=re.IGNORECASE).strip()
+        if not user_text:
+            user_text = "hi"
+
+    norm_q = normalize_text(user_text)
+
+    # 1. पहले चेक करें कि क्या बोट को यह सवाल पहले से याद है?
+    cached_reply = get_learned_answer(norm_q, is_owner)
+    if cached_reply:
+        await client.send_chat_action(message.chat.id, enums.ChatAction.TYPING)
+        await asyncio.sleep(0.5)
+        faq_col.update_one({"question": norm_q}, {"\$inc": {"count": 1}})
+        save_message(user_id, "user", user_text)
+        save_message(user_id, "assistant", cached_reply)
+        return await message.reply_text(cached_reply, quote=True)
+
+    # 2. अगर याद नहीं है, तो लगातार typing... दिखाएँ और एक ही सिंगल जवाब भेजें
+    stop_typing = asyncio.Event()
+    typing_task = asyncio.create_task(keep_typing(client, message.chat.id, stop_typing))
+
+    try:
+        messages = get_user_history(user_id, is_owner)
+        messages.append({"role": "user", "content": user_text})
+
+        bot_reply = await asyncio.to_thread(ask_free_ai, messages)
+
+        save_message(user_id, "user", user_text)
+        save_message(user_id, "assistant", bot_reply)
+
+        if not is_owner:
+            record_and_learn
