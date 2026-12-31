@@ -13,6 +13,7 @@ from pyrogram import Client, filters, enums
 from pyrogram.types import Message
 from pymongo import MongoClient
 from g4f.client import Client as G4FClient
+from g4f.Provider import PollinationsAI, DDG, Blackbox
 
 # लोकल टेस्टिंग के लिए .env फाइल लोड करें
 load_dotenv()
@@ -35,6 +36,9 @@ if not all([API_ID, API_HASH, BOT_TOKEN, MONGO_URL, OWNER_ID]):
 
 app = Client("g4f_mongo_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
 ai_client = G4FClient()
+
+# फ्री प्रोवाइडर्स की लिस्ट (एक फेल हो तो दूसरा अपने आप काम करेगा)
+FREE_PROVIDERS = [PollinationsAI, DDG, Blackbox]
 
 # MongoDB कनेक्शन
 mongo_client = MongoClient(MONGO_URL)
@@ -78,6 +82,25 @@ async def keep_typing(client: Client, chat_id: int, stop_event: asyncio.Event):
             await asyncio.wait_for(stop_event.wait(), timeout=4.0)
         except asyncio.TimeoutError:
             pass
+
+
+# फ्री प्रोवाइडर्स से बारी-बारी जवाब लाने वाला फंक्शन
+def ask_free_ai(messages):
+    last_error = None
+    for provider in FREE_PROVIDERS:
+        try:
+            response = ai_client.chat.completions.create(
+                model="gpt-4o-mini",
+                provider=provider,
+                messages=messages
+            )
+            content = response.choices[0].message.content
+            if content and content.strip():
+                return content.strip()
+        except Exception as e:
+            last_error = e
+            continue
+    raise last_error or RuntimeError("सभी फ्री प्रोवाइडर अभी व्यस्त हैं।")
 
 
 # MongoDB से यूज़र की पुरानी चैट निकालना (Short Reply + Name + Owner सेटिंग के साथ)
@@ -162,14 +185,16 @@ async def start_cmd(client: Client, message: Message):
     else:
         await message.reply_text(
             f"नमस्ते **{message.from_user.first_name}**! 🤖\n"
-            f"मेरा नाम **{BOT_NAME}** है। मुझसे कुछ भी पूछें, मैं छोटे और सटीक जवाब दूँगा।\n"
-            "पुरानी चैट डिलीट करने के लिए `/clear` लिखें।"
+            f"मेरा नाम **{BOT_NAME}** है। मुझसे कुछ भी पूछें, मैं छोटे और सटीक जवाब दूँगा।"
         )
 
 
-# /clear कमांड
+# /clear कमांड (सिर्फ Owner के लिए)
 @app.on_message(filters.command("clear") & filters.private)
 async def clear_cmd(client: Client, message: Message):
+    if message.from_user.id != OWNER_ID:
+        return await message.reply_text("❌ यह कमांड सिर्फ मेरे Owner के लिए है!")
+
     user_id = message.from_user.id
     chats_col.delete_one({"user_id": user_id})
     await message.reply_text("🗑️ आपकी पुरानी चैट हिस्ट्री MongoDB से डिलीट कर दी गई है!")
@@ -200,7 +225,7 @@ async def stats_cmd(client: Client, message: Message):
     )
 
 
-# प्राइवेट और ग्रुप दोनों चैट को हैंडल करने के लिए
+# प्राइवेट और ग्रुप दोनों के हर सिंगल मैसेज पर जवाब देने के लिए
 @app.on_message(filters.text & (filters.private | filters.group) & ~filters.command(["start", "clear", "clearcache", "stats"]))
 async def chat_handler(client: Client, message: Message):
     if not message.from_user:
@@ -210,21 +235,10 @@ async def chat_handler(client: Client, message: Message):
     user_text = message.text.strip()
     is_owner = (user_id == OWNER_ID)
 
-    # ग्रुप चैट में सिर्फ टैग (@bot_username) या रिप्लाई करने पर ही जवाब दें
+    # अगर ग्रुप में किसी ने @bot_username लिखा हो, तो उसे मैसेज से हटा दें
     if message.chat.type in [enums.ChatType.GROUP, enums.ChatType.SUPERGROUP]:
         bot_info = await client.get_me()
         bot_username = (bot_info.username or "").lower()
-
-        is_tagged = bool(bot_username and f"@{bot_username}" in user_text.lower())
-        is_replied = bool(
-            message.reply_to_message
-            and message.reply_to_message.from_user
-            and message.reply_to_message.from_user.id == bot_info.id
-        )
-
-        if not (is_tagged or is_replied):
-            return
-
         if bot_username:
             user_text = re.sub(rf"@{re.escape(bot_username)}", "", user_text, flags=re.IGNORECASE).strip()
         if not user_text:
@@ -250,12 +264,7 @@ async def chat_handler(client: Client, message: Message):
         messages = get_user_history(user_id, is_owner)
         messages.append({"role": "user", "content": user_text})
 
-        response = await asyncio.to_thread(
-            ai_client.chat.completions.create,
-            model="gpt-4o-mini",
-            messages=messages
-        )
-        bot_reply = response.choices[0].message.content
+        bot_reply = await asyncio.to_thread(ask_free_ai, messages)
 
         save_message(user_id, "user", user_text)
         save_message(user_id, "assistant", bot_reply)
