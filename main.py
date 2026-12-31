@@ -24,7 +24,7 @@ API_HASH = os.getenv("API_HASH", "")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 MONGO_URL = os.getenv("MONGO_URL", "")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
-LOG_GROUP_ID = int(os.getenv("LOG_GROUP_ID", "0"))  # सीखने वाले मैसेज सेव करने के लिए (-100...)
+LOG_GROUP_ID = int(os.getenv("LOG_GROUP_ID", "0"))  # सीखने वाले मैसेज सेव करने वाला Private Channel (-100...)
 BOT_NAME = os.getenv("BOT_NAME", "Miss")
 MIN_COUNT_TO_LEARN = int(os.getenv("MIN_COUNT_TO_LEARN", "2"))
 PORT = int(os.getenv("PORT", "8080"))
@@ -66,7 +66,7 @@ FREE_PROVIDERS = get_working_free_providers()
 mongo_client = MongoClient(MONGO_URL)
 db = mongo_client["G4F_ChatBot_DB"]
 chats_col = db["user_chats"]       # यूज़र की पर्सनल चैट हिस्ट्री के लिए
-faq_col = db["learned_answers"]    # बार-बार पूछे जाने वाले और सीखे हुए सवालों की मेमोरी के लिए
+faq_col = db["learned_answers"]    # Channel व बार-बार पूछे गए सवालों की मेमोरी के लिए
 
 
 # Render/होस्टिंग पर Port Open रखने के लिए हल्का वेब सर्वर
@@ -137,6 +137,39 @@ async def keep_typing(client: Client, chat_id: int, stop_event: asyncio.Event):
             await asyncio.wait_for(stop_event.wait(), timeout=4.0)
         except asyncio.TimeoutError:
             pass
+
+
+# Channel के पोस्ट (नए या एडिट किए हुए) को parse करके मेमोरी में सेव करना
+async def sync_channel_post(msg: Message):
+    if not msg.text:
+        return
+    m_match = re.search(r"Message:\s*`?(.+?)`?\s*(?:\n|$)", msg.text, re.IGNORECASE)
+    r_match = re.search(r"Reply:\s*`?(.+?)`?\s*(?:\n|$)", msg.text, re.IGNORECASE)
+    e_match = re.search(r"Emotion:\s*(.+?)\s*(?:\n|$)", msg.text, re.IGNORECASE)
+    if m_match and r_match:
+        q_norm = normalize_text(m_match.group(1))
+        ans = r_match.group(1).strip()
+        emo = e_match.group(1).strip() if e_match else detect_emotion(ans)
+        if q_norm and ans:
+            faq_col.update_one(
+                {"question": q_norm},
+                {"$set": {"answer": ans, "emotion": emo, "count": MIN_COUNT_TO_LEARN, "source": "channel"}},
+                upsert=True
+            )
+
+
+# Channel में नया पोस्ट आने पर तुरंत sync करें
+@app.on_message(filters.channel)
+async def channel_sync_handler(client: Client, message: Message):
+    if LOG_GROUP_ID and message.chat.id == LOG_GROUP_ID:
+        await sync_channel_post(message)
+
+
+# Channel में कोई पुराना पोस्ट एडिट होने पर तुरंत update करें
+@app.on_edited_message(filters.channel)
+async def channel_edit_sync_handler(client: Client, message: Message):
+    if LOG_GROUP_ID and message.chat.id == LOG_GROUP_ID:
+        await sync_channel_post(message)
 
 
 # पहले G4F_BASE_URL + G4F_API_KEY से, और फेल होने पर Auto-detected फ्री प्रोवाइडर्स से जवाब लाएँ
@@ -219,7 +252,7 @@ def save_message(user_id: int, role: str, content: str):
     )
 
 
-# बार-बार पूछे गए या सीखे गए सवाल का जवाब चेक करना
+# बार-बार पूछे गए या Channel से सीखे गए सवाल का जवाब चेक करना
 def get_learned_answer(norm_question: str, is_owner: bool):
     if is_owner:
         return None
@@ -294,13 +327,15 @@ async def stats_cmd(client: Client, message: Message):
 
     total_users = chats_col.count_documents({})
     learned_count = faq_col.count_documents({"count": {"$gte": MIN_COUNT_TO_LEARN}})
+    channel_count = faq_col.count_documents({"source": "channel"})
     api_status = "सेट है ✅" if G4F_API_KEY else "सेट नहीं है ❌"
     log_status = f"`{LOG_GROUP_ID}` ✅" if LOG_GROUP_ID else "सेट नहीं है ❌"
     await message.reply_text(
         f"📊 **बोट स्टेटस:**\n"
         f"• कुल यूज़र्स (MongoDB): `{total_users}`\n"
-        f"• सीखे हुए पक्के जवाब: `{learned_count}`\n"
-        f"• Log Group ID: {log_status}\n"
+        f"• कुल सीखे हुए जवाब: `{learned_count}`\n"
+        f"• Channel से Sync किए गए जवाब: `{channel_count}`\n"
+        f"• Log Channel ID: {log_status}\n"
         f"• Base URL: `{G4F_BASE_URL}`\n"
         f"• G4F API Key: `{api_status}`\n"
         f"• Auto-detected फ्री प्रोवाइडर्स: `{len(FREE_PROVIDERS)}`"
@@ -321,7 +356,7 @@ async def chat_handler(client: Client, message: Message):
     if should_ignore_message(user_text):
         return
 
-    # ग्रुप चैट में चेक करें (और LOG_GROUP_ID वाले ग्रुप में कुछ न करें)
+    # ग्रुप चैट में चेक करें (और LOG_GROUP_ID वाले चैनल में कुछ न करें)
     if LOG_GROUP_ID and message.chat.id == LOG_GROUP_ID:
         return
 
@@ -351,17 +386,21 @@ async def chat_handler(client: Client, message: Message):
                 if 2 <= len(orig_q) <= 100 and 1 <= len(human_reply.split()) <= 6:
                     emotion = detect_emotion(human_reply)
 
-                    # MongoDB में सवाल + जवाब + emotion सेव करें
+                    # MongoDB में सवाल + जवाब + emotion तुरंत सेव करें (count = MIN_COUNT_TO_LEARN ताकि तुरंत रिप्लाई दे सके)
                     faq_col.update_one(
                         {"question": orig_q},
                         {
-                            "$inc": {"count": 1},
-                            "$set": {"answer": human_reply, "emotion": emotion}
+                            "$set": {
+                                "answer": human_reply,
+                                "emotion": emotion,
+                                "count": MIN_COUNT_TO_LEARN,
+                                "source": "channel"
+                            }
                         },
                         upsert=True
                     )
 
-                    # LOG_GROUP_ID में emotion के साथ कॉपी करके भेजें
+                    # LOG_GROUP_ID (Private Channel) में emotion के साथ कॉपी करके भेजें
                     if LOG_GROUP_ID:
                         try:
                             await client.send_message(
@@ -385,7 +424,7 @@ async def chat_handler(client: Client, message: Message):
 
     norm_q = normalize_text(user_text)
 
-    # 1. पहले चेक करें कि क्या बोट को यह सवाल पहले से याद है?
+    # 1. पहले चेक करें कि क्या बोट को यह सवाल (Channel / MongoDB से) पहले से याद है?
     cached_reply = get_learned_answer(norm_q, is_owner)
     if cached_reply:
         await client.send_chat_action(message.chat.id, enums.ChatAction.TYPING)
@@ -430,6 +469,6 @@ if __name__ == "__main__":
     print(
         f"{BOT_NAME} बोट पोर्ट {PORT} पर चालू हो गया है "
         f"(Base URL: {G4F_BASE_URL}, API Key: {'Yes' if G4F_API_KEY else 'No'}, "
-        f"Log Group: {LOG_GROUP_ID}, Free Providers: {len(FREE_PROVIDERS)})..."
+        f"Log Channel: {LOG_GROUP_ID}, Free Providers: {len(FREE_PROVIDERS)})..."
     )
     app.run()
