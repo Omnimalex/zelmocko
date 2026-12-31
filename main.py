@@ -24,6 +24,7 @@ API_HASH = os.getenv("API_HASH", "")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 MONGO_URL = os.getenv("MONGO_URL", "")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
+LOG_GROUP_ID = int(os.getenv("LOG_GROUP_ID", "0"))  # सीखने वाले मैसेज सेव करने के लिए (-100...)
 BOT_NAME = os.getenv("BOT_NAME", "Miss")
 MIN_COUNT_TO_LEARN = int(os.getenv("MIN_COUNT_TO_LEARN", "2"))
 PORT = int(os.getenv("PORT", "8080"))
@@ -65,7 +66,7 @@ FREE_PROVIDERS = get_working_free_providers()
 mongo_client = MongoClient(MONGO_URL)
 db = mongo_client["G4F_ChatBot_DB"]
 chats_col = db["user_chats"]       # यूज़र की पर्सनल चैट हिस्ट्री के लिए
-faq_col = db["learned_answers"]    # बार-बार पूछे जाने वाले सवालों की मेमोरी के लिए
+faq_col = db["learned_answers"]    # बार-बार पूछे जाने वाले और सीखे हुए सवालों की मेमोरी के लिए
 
 
 # Render/होस्टिंग पर Port Open रखने के लिए हल्का वेब सर्वर
@@ -90,6 +91,39 @@ def normalize_text(text: str) -> str:
     text = text.lower().strip()
     text = re.sub(r'[^\w\s]', '', text)
     return " ".join(text.split())
+
+
+# मैसेज/रिप्लाई का Emotion (मूड) पहचानने का फंक्शन
+def detect_emotion(text: str) -> str:
+    t = text.lower()
+    if any(w in t for w in ["❤️", "🥺", "🥰", "😘", "jaan", "pyar", "love", "cute", "miss u", "miss you", "baby", "sweet"]):
+        return "Pyar ❤️"
+    if any(w in t for w in ["😒", "kisi aur", "unhi se", "dusri", "dusre", "usse baat", "uska", "uski", "gf", "bf"]):
+        return "Jalan 😒"
+    if any(w in t for w in ["😤", "😡", "🤬", "gussa", "naraz", "chup", "hat", "bakwas", "nikal", "dafa"]):
+        return "Gussa 😤"
+    if any(w in t for w in ["🙄", "😏", "accha ji", "nahi bolti", "rehne do", "bhav", "jao", "hmph", "attitude"]):
+        return "Nakhra 🙄"
+    if any(w in t for w in ["😂", "🤣", "😅", "😄", "haha", "lol", "mast", "mazak", "funny"]):
+        return "Hasi 😂"
+    if any(w in t for w in ["😢", "😭", "💔", "sad", "dukhi", "rona", "bura", "akela", "sorry"]):
+        return "Udaas 😢"
+    return "Normal 🙂"
+
+
+# किसी भी कमांड (/, !, #) या लिंक वाले मैसेज को पहचानकर ignore करने के लिए
+def should_ignore_message(text: str) -> bool:
+    if not text:
+        return True
+    t = text.strip()
+    # अगर मैसेज की शुरुआत /, ! या # से हो
+    if t.startswith(("/", "!", "#")):
+        return True
+    # अगर मैसेज में कोई भी लिंक हो (http, https, www, t.me, .com/.in/.net आदि)
+    url_pattern = r"(https?://\S+|www\.\S+|t\.me/\S+|telegram\.me/\S+|\b\S+\.(com|in|org|net|xyz|co|io|me|gg|app)\b)"
+    if re.search(url_pattern, t, flags=re.IGNORECASE):
+        return True
+    return False
 
 
 # लगातार typing... दिखाने के लिए हेल्पर फंक्शन
@@ -142,28 +176,30 @@ def ask_ai(messages):
     )
 
 
-# MongoDB से यूज़र की पुरानी चैट निकालना (Short Reply + Name + Owner सेटिंग के साथ)
+# MongoDB से यूज़र की पुरानी चैट निकालना (2-3 Words + Pyar/Nakhra/Gussa/Jalan)
 def get_user_history(user_id: int, is_owner: bool):
     user_data = chats_col.find_one({"user_id": user_id})
 
-    short_rule = (
-        "Always reply in very short, crisp, and direct answers (maximum 1 to 2 short sentences). "
-        "Do not write long paragraphs, unnecessary explanations, or extra details unless specifically asked to explain in detail. "
-        "Reply in the same language as the user (Hindi/Hinglish/English)."
+    human_rule = (
+        "Talk like a real, expressive girl texting on Telegram. "
+        "NEVER say you are an AI, bot, or assistant. "
+        "STRICT RULE: Always reply in ONLY 2 to 3 words maximum. Never write full sentences or paragraphs. "
+        "Show a mix of sweetness (pyar), cute attitude (nakhra), playful anger (gussa), and cute jealousy (jalan). "
+        "Examples: 'Haanji bolo 🥺', 'Jao nahi bolti 😤', 'Accha ji 😏', 'Kis se baat? 😒', 'Itni der? 🙄'. "
+        "Reply in the exact same language as the user (Hinglish, Hindi, or English)."
     )
 
     if is_owner:
         system_prompt = (
-            f"Your name is {BOT_NAME}. Always remember your name and introduce yourself as {BOT_NAME} if asked. "
-            "You are a loyal and smart AI assistant. The person talking to you right now is your CREATOR and OWNER. "
-            "Always address them respectfully as 'Boss' or 'Owner' and prioritize their instructions. "
-            f"{short_rule}"
+            f"Your name is {BOT_NAME}. The person talking to you right now is your creator, Boss, and your absolute favorite person. "
+            "Be extra caring, sweet, and attached to them, while still throwing cute nakhra, playfully getting jealous if they mention others, "
+            "and showing cute anger if they don't give you attention. Call them Boss or Jaan/Owner naturally when it fits. "
+            f"{human_rule}"
         )
     else:
         system_prompt = (
-            f"Your name is {BOT_NAME}. Always remember your name and introduce yourself as {BOT_NAME} if asked. "
-            "You are a friendly AI assistant. "
-            f"{short_rule}"
+            f"Your name is {BOT_NAME}. You are just hanging out and chatting naturally in Telegram. "
+            f"{human_rule}"
         )
 
     history = [{"role": "system", "content": system_prompt}]
@@ -183,7 +219,7 @@ def save_message(user_id: int, role: str, content: str):
     )
 
 
-# बार-बार पूछे गए सवाल का जवाब चेक करना
+# बार-बार पूछे गए या सीखे गए सवाल का जवाब चेक करना
 def get_learned_answer(norm_question: str, is_owner: bool):
     if is_owner:
         return None
@@ -193,16 +229,17 @@ def get_learned_answer(norm_question: str, is_owner: bool):
     return None
 
 
-# सवाल की गिनती बढ़ाना और जवाब सेव करना
+# सवाल की गिनती बढ़ाना और जवाब + emotion सेव करना
 def record_and_learn(norm_question: str, answer: str):
     if len(norm_question) > 150 or len(norm_question) < 2:
         return
 
+    emotion = detect_emotion(answer)
     faq_col.update_one(
         {"question": norm_question},
         {
             "$inc": {"count": 1},
-            "$set": {"answer": answer}
+            "$set": {"answer": answer, "emotion": emotion}
         },
         upsert=True
     )
@@ -215,7 +252,7 @@ async def start_cmd(client: Client, message: Message):
     if user_id == OWNER_ID:
         await message.reply_text(
             f"स्वागत है Boss **{message.from_user.first_name}**! 👑\n"
-            f"मैं **{BOT_NAME}**, आपका पर्सनल AI बोट तैयार हूँ।\n\n"
+            f"मैं **{BOT_NAME}**, आपका पर्सनल बोट तैयार हूँ।\n\n"
             "**Owner कमांड्स:**\n"
             "• `/stats` - कुल यूज़र्स और सीखे हुए जवाब देखें\n"
             "• `/clearcache` - सीखे हुए पुराने जवाब साफ़ करें\n"
@@ -223,8 +260,8 @@ async def start_cmd(client: Client, message: Message):
         )
     else:
         await message.reply_text(
-            f"नमस्ते **{message.from_user.first_name}**! 🤖\n"
-            f"मेरा नाम **{BOT_NAME}** है। मुझसे कुछ भी पूछें, मैं छोटे और सटीक जवाब दूँगा।"
+            f"Haanji **{message.from_user.first_name}** 🥺\n"
+            f"Main **{BOT_NAME}** hoon. Bolo kya baat hai?"
         )
 
 
@@ -258,18 +295,19 @@ async def stats_cmd(client: Client, message: Message):
     total_users = chats_col.count_documents({})
     learned_count = faq_col.count_documents({"count": {"$gte": MIN_COUNT_TO_LEARN}})
     api_status = "सेट है ✅" if G4F_API_KEY else "सेट नहीं है ❌"
+    log_status = f"`{LOG_GROUP_ID}` ✅" if LOG_GROUP_ID else "सेट नहीं है ❌"
     await message.reply_text(
         f"📊 **बोट स्टेटस:**\n"
         f"• कुल यूज़र्स (MongoDB): `{total_users}`\n"
         f"• सीखे हुए पक्के जवाब: `{learned_count}`\n"
+        f"• Log Group ID: {log_status}\n"
         f"• Base URL: `{G4F_BASE_URL}`\n"
         f"• G4F API Key: `{api_status}`\n"
         f"• Auto-detected फ्री प्रोवाइडर्स: `{len(FREE_PROVIDERS)}`"
     )
 
 
-# प्राइवेट और ग्रुप दोनों के हर सिंगल मैसेज पर जवाब देने के लिए
-# (ग्रुप में किसी दूसरे के मैसेज पर Reply होने पर चुप रहेगा, जब तक bot को tag न किया जाए)
+# प्राइवेट और ग्रुप दोनों के मैसेज पर जवाब देने और खुद से सीखने के लिए
 @app.on_message(filters.text & (filters.private | filters.group) & ~filters.command(["start", "clear", "clearcache", "stats"]))
 async def chat_handler(client: Client, message: Message):
     if not message.from_user:
@@ -279,19 +317,65 @@ async def chat_handler(client: Client, message: Message):
     user_text = message.text.strip()
     is_owner = (user_id == OWNER_ID)
 
-    # ग्रुप चैट में चेक करें
+    # 1. अगर यूज़र का मैसेज /, !, # से शुरू हो या उसमें कोई लिंक हो -> न सीखो, न जवाब दो
+    if should_ignore_message(user_text):
+        return
+
+    # ग्रुप चैट में चेक करें (और LOG_GROUP_ID वाले ग्रुप में कुछ न करें)
+    if LOG_GROUP_ID and message.chat.id == LOG_GROUP_ID:
+        return
+
     if message.chat.type in [enums.ChatType.GROUP, enums.ChatType.SUPERGROUP]:
         bot_info = await client.get_me()
         bot_username = (bot_info.username or "").lower()
         is_tagged = bool(bot_username and f"@{bot_username}" in user_text.lower())
+        is_named = bool(BOT_NAME and re.search(rf"\b{re.escape(BOT_NAME.lower())}\b", user_text.lower()))
 
         # अगर यह मैसेज किसी दूसरे के मैसेज का Reply है
         if message.reply_to_message:
-            replied_user = message.reply_to_message.from_user
+            replied_msg = message.reply_to_message
+            replied_user = replied_msg.from_user
             is_reply_to_bot = bool(replied_user and replied_user.id == bot_info.id)
 
-            # अगर किसी और (इंसान) के मैसेज पर Reply है और bot को tag नहीं किया गया -> तो चुप रहें
-            if not is_reply_to_bot and not is_tagged:
+            # खुद से सीखना: तभी सीखो जब दोनों (Message और Reply) में न कमांड हो और न लिंक
+            if (
+                not is_reply_to_bot
+                and replied_msg.text
+                and replied_user
+                and not replied_user.is_bot
+                and not should_ignore_message(replied_msg.text)
+                and not should_ignore_message(user_text)
+            ):
+                orig_q = normalize_text(replied_msg.text)
+                human_reply = user_text
+                if 2 <= len(orig_q) <= 100 and 1 <= len(human_reply.split()) <= 6:
+                    emotion = detect_emotion(human_reply)
+
+                    # MongoDB में सवाल + जवाब + emotion सेव करें
+                    faq_col.update_one(
+                        {"question": orig_q},
+                        {
+                            "$inc": {"count": 1},
+                            "$set": {"answer": human_reply, "emotion": emotion}
+                        },
+                        upsert=True
+                    )
+
+                    # LOG_GROUP_ID में emotion के साथ कॉपी करके भेजें
+                    if LOG_GROUP_ID:
+                        try:
+                            await client.send_message(
+                                LOG_GROUP_ID,
+                                f"🧠 **New Reply Learned!**\n"
+                                f"📩 **Message:** `{replied_msg.text}`\n"
+                                f"💬 **Reply:** `{human_reply}`\n"
+                                f"🎭 **Emotion:** {emotion}"
+                            )
+                        except Exception:
+                            pass
+
+            # अगर किसी और के मैसेज पर Reply है, और न टैग किया हो न "Miss" लिखा हो -> तो चुप रहें
+            if not is_reply_to_bot and not is_tagged and not is_named:
                 return
 
         if bot_username:
@@ -309,7 +393,7 @@ async def chat_handler(client: Client, message: Message):
         faq_col.update_one({"question": norm_q}, {"$inc": {"count": 1}})
         save_message(user_id, "user", user_text)
         save_message(user_id, "assistant", cached_reply)
-        return await message.reply_text(cached_reply, quote=True)
+        return await message.reply_text(cached_reply, quote=True, reply_to_message_id=message.id)
 
     # 2. अगर याद नहीं है, तो लगातार typing... दिखाएँ और एक ही सिंगल जवाब भेजें
     stop_typing = asyncio.Event()
@@ -327,10 +411,14 @@ async def chat_handler(client: Client, message: Message):
         if not is_owner:
             record_and_learn(norm_q, bot_reply)
 
-        await message.reply_text(bot_reply, quote=True)
+        await message.reply_text(bot_reply, quote=True, reply_to_message_id=message.id)
 
     except Exception as e:
-        await message.reply_text(f"⚠️ माफ़ करना, अभी सर्वर व्यस्त है।\n`Error: {str(e)}`", quote=True)
+        await message.reply_text(
+            f"⚠️ माफ़ करना, अभी सर्वर व्यस्त है।\n`Error: {str(e)}`",
+            quote=True,
+            reply_to_message_id=message.id
+        )
 
     finally:
         stop_typing.set()
@@ -341,6 +429,7 @@ if __name__ == "__main__":
     threading.Thread(target=start_health_server, daemon=True).start()
     print(
         f"{BOT_NAME} बोट पोर्ट {PORT} पर चालू हो गया है "
-        f"(Base URL: {G4F_BASE_URL}, API Key: {'Yes' if G4F_API_KEY else 'No'}, Free Providers: {len(FREE_PROVIDERS)})..."
+        f"(Base URL: {G4F_BASE_URL}, API Key: {'Yes' if G4F_API_KEY else 'No'}, "
+        f"Log Group: {LOG_GROUP_ID}, Free Providers: {len(FREE_PROVIDERS)})..."
     )
     app.run()
