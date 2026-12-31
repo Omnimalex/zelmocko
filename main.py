@@ -162,7 +162,7 @@ def get_user_history(user_id: int, is_owner: bool):
 def save_message(user_id: int, role: str, content: str):
     chats_col.update_one(
         {"user_id": user_id},
-        {"\$push": {"messages": {"role": role, "content": content}}},
+        {"$push": {"messages": {"role": role, "content": content}}},
         upsert=True
     )
 
@@ -185,8 +185,8 @@ def record_and_learn(norm_question: str, answer: str):
     faq_col.update_one(
         {"question": norm_question},
         {
-            "\$inc": {"count": 1},
-            "\$set": {"answer": answer}
+            "$inc": {"count": 1},
+            "$set": {"answer": answer}
         },
         upsert=True
     )
@@ -240,7 +240,7 @@ async def stats_cmd(client: Client, message: Message):
         return await message.reply_text("❌ यह कमांड सिर्फ मेरे Owner के लिए है!")
 
     total_users = chats_col.count_documents({})
-    learned_count = faq_col.count_documents({"count": {"\$gte": MIN_COUNT_TO_LEARN}})
+    learned_count = faq_col.count_documents({"count": {"$gte": MIN_COUNT_TO_LEARN}})
     await message.reply_text(
         f"📊 **बोट स्टेटस:**\n"
         f"• कुल यूज़र्स (MongoDB): `{total_users}`\n"
@@ -275,7 +275,7 @@ async def chat_handler(client: Client, message: Message):
     if cached_reply:
         await client.send_chat_action(message.chat.id, enums.ChatAction.TYPING)
         await asyncio.sleep(0.5)
-        faq_col.update_one({"question": norm_q}, {"\$inc": {"count": 1}})
+        faq_col.update_one({"question": norm_q}, {"$inc": {"count": 1}})
         save_message(user_id, "user", user_text)
         save_message(user_id, "assistant", cached_reply)
         return await message.reply_text(cached_reply, quote=True)
@@ -294,4 +294,19 @@ async def chat_handler(client: Client, message: Message):
         save_message(user_id, "assistant", bot_reply)
 
         if not is_owner:
-            record_and_learn
+            record_and_learn(norm_q, bot_reply)
+
+        await message.reply_text(bot_reply, quote=True)
+
+    except Exception as e:
+        await message.reply_text(f"⚠️ माफ़ करना, अभी सर्वर व्यस्त है।\n`Error: {str(e)}`", quote=True)
+
+    finally:
+        stop_typing.set()
+        typing_task.cancel()
+
+
+if __name__ == "__main__":
+    threading.Thread(target=start_health_server, daemon=True).start()
+    print(f"{BOT_NAME} बोट पोर्ट {PORT} पर चालू हो गया है (Free Providers Loaded: {len(FREE_PROVIDERS)})...")
+    app.run()
