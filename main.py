@@ -27,6 +27,8 @@ OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 BOT_NAME = os.getenv("BOT_NAME", "Miss")
 MIN_COUNT_TO_LEARN = int(os.getenv("MIN_COUNT_TO_LEARN", "2"))
 PORT = int(os.getenv("PORT", "8080"))
+G4F_API_KEY = os.getenv("G4F_API_KEY", "").strip()
+G4F_BASE_URL = os.getenv("G4F_BASE_URL", "https://g4f.space/v1").strip()
 # =========================================================
 
 if not all([API_ID, API_HASH, BOT_TOKEN, MONGO_URL, OWNER_ID]):
@@ -35,20 +37,29 @@ if not all([API_ID, API_HASH, BOT_TOKEN, MONGO_URL, OWNER_ID]):
     )
 
 app = Client("g4f_mongo_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
-ai_client = G4FClient()
 
-# आपके इंस्टॉल किए गए g4f वर्ज़न के हिसाब से मौजूद फ्री प्रोवाइडर्स अपने आप लोड करें
-CANDIDATE_PROVIDERS = [
-    "PollinationsAI", "DDG", "Blackbox", "DuckDuckGo",
-    "DeepInfra", "HuggingChat", "ChatgptFree", "Liaobots",
-    "FreeGpt", "Koala", "Pizzagpt"
-]
+# https://g4f.space/v1 और API Key (अगर सेट हो) के साथ क्लाइंट बनाएँ
+ai_client = G4FClient(
+    base_url=G4F_BASE_URL,
+    api_key=G4F_API_KEY if G4F_API_KEY else None
+)
 
-FREE_PROVIDERS = [
-    getattr(g4f_providers, name)
-    for name in CANDIDATE_PROVIDERS
-    if hasattr(g4f_providers, name)
-]
+
+# g4f में मौजूद सभी working=True और बिना auth वाले फ्री प्रोवाइडर्स को अपने आप ढूँढें
+def get_working_free_providers():
+    free_list = []
+    for name in dir(g4f_providers):
+        provider = getattr(g4f_providers, name)
+        if (
+            isinstance(provider, type)
+            and getattr(provider, "working", False) is True
+            and getattr(provider, "needs_auth", False) is False
+        ):
+            free_list.append(provider)
+    return free_list
+
+
+FREE_PROVIDERS = get_working_free_providers()
 
 # MongoDB कनेक्शन
 mongo_client = MongoClient(MONGO_URL)
@@ -94,9 +105,24 @@ async def keep_typing(client: Client, chat_id: int, stop_event: asyncio.Event):
             pass
 
 
-# फ्री प्रोवाइडर्स से बारी-बारी जवाब लाने वाला फंक्शन
-def ask_free_ai(messages):
+# पहले G4F_BASE_URL + G4F_API_KEY से, और फेल होने पर Auto-detected फ्री प्रोवाइडर्स से जवाब लाएँ
+def ask_ai(messages):
     last_error = None
+
+    # 1. पहले https://g4f.space/v1 (base_url) और API Key से ट्राई करें
+    if G4F_API_KEY or G4F_BASE_URL:
+        try:
+            response = ai_client.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=messages
+            )
+            content = response.choices[0].message.content
+            if content and content.strip():
+                return content.strip()
+        except Exception as e:
+            last_error = e
+
+    # 2. अगर ऊपर वाला फेल हो जाए, तो ऑटो-डिटेक्ट किए गए फ्री प्रोवाइडर्स को बारी-बारी ट्राई करें
     for provider in FREE_PROVIDERS:
         try:
             response = ai_client.chat.completions.create(
@@ -111,19 +137,9 @@ def ask_free_ai(messages):
             last_error = e
             continue
 
-    # आखिरी कोशिश: बिना किसी खास प्रोवाइडर के डिफ़ॉल्ट कॉल
-    try:
-        response = ai_client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=messages
-        )
-        content = response.choices[0].message.content
-        if content and content.strip():
-            return content.strip()
-    except Exception as e:
-        last_error = e
-
-    raise last_error or RuntimeError("सभी फ्री प्रोवाइडर अभी व्यस्त हैं।")
+    raise last_error or RuntimeError(
+        "कोई भी प्रोवाइडर अभी जवाब नहीं दे रहा है। कृपया G4F_API_KEY चेक करें।"
+    )
 
 
 # MongoDB से यूज़र की पुरानी चैट निकालना (Short Reply + Name + Owner सेटिंग के साथ)
@@ -241,15 +257,19 @@ async def stats_cmd(client: Client, message: Message):
 
     total_users = chats_col.count_documents({})
     learned_count = faq_col.count_documents({"count": {"$gte": MIN_COUNT_TO_LEARN}})
+    api_status = "सेट है ✅" if G4F_API_KEY else "सेट नहीं है ❌"
     await message.reply_text(
         f"📊 **बोट स्टेटस:**\n"
         f"• कुल यूज़र्स (MongoDB): `{total_users}`\n"
         f"• सीखे हुए पक्के जवाब: `{learned_count}`\n"
-        f"• लोड किए गए फ्री प्रोवाइडर्स: `{len(FREE_PROVIDERS)}`"
+        f"• Base URL: `{G4F_BASE_URL}`\n"
+        f"• G4F API Key: `{api_status}`\n"
+        f"• Auto-detected फ्री प्रोवाइडर्स: `{len(FREE_PROVIDERS)}`"
     )
 
 
 # प्राइवेट और ग्रुप दोनों के हर सिंगल मैसेज पर जवाब देने के लिए
+# (ग्रुप में किसी दूसरे के मैसेज पर Reply होने पर चुप रहेगा, जब तक bot को tag न किया जाए)
 @app.on_message(filters.text & (filters.private | filters.group) & ~filters.command(["start", "clear", "clearcache", "stats"]))
 async def chat_handler(client: Client, message: Message):
     if not message.from_user:
@@ -259,10 +279,21 @@ async def chat_handler(client: Client, message: Message):
     user_text = message.text.strip()
     is_owner = (user_id == OWNER_ID)
 
-    # अगर ग्रुप में किसी ने @bot_username लिखा हो, तो उसे मैसेज से हटा दें
+    # ग्रुप चैट में चेक करें
     if message.chat.type in [enums.ChatType.GROUP, enums.ChatType.SUPERGROUP]:
         bot_info = await client.get_me()
         bot_username = (bot_info.username or "").lower()
+        is_tagged = bool(bot_username and f"@{bot_username}" in user_text.lower())
+
+        # अगर यह मैसेज किसी दूसरे के मैसेज का Reply है
+        if message.reply_to_message:
+            replied_user = message.reply_to_message.from_user
+            is_reply_to_bot = bool(replied_user and replied_user.id == bot_info.id)
+
+            # अगर किसी और (इंसान) के मैसेज पर Reply है और bot को tag नहीं किया गया -> तो चुप रहें
+            if not is_reply_to_bot and not is_tagged:
+                return
+
         if bot_username:
             user_text = re.sub(rf"@{re.escape(bot_username)}", "", user_text, flags=re.IGNORECASE).strip()
         if not user_text:
@@ -288,7 +319,7 @@ async def chat_handler(client: Client, message: Message):
         messages = get_user_history(user_id, is_owner)
         messages.append({"role": "user", "content": user_text})
 
-        bot_reply = await asyncio.to_thread(ask_free_ai, messages)
+        bot_reply = await asyncio.to_thread(ask_ai, messages)
 
         save_message(user_id, "user", user_text)
         save_message(user_id, "assistant", bot_reply)
@@ -308,5 +339,8 @@ async def chat_handler(client: Client, message: Message):
 
 if __name__ == "__main__":
     threading.Thread(target=start_health_server, daemon=True).start()
-    print(f"{BOT_NAME} बोट पोर्ट {PORT} पर चालू हो गया है (Free Providers Loaded: {len(FREE_PROVIDERS)})...")
+    print(
+        f"{BOT_NAME} बोट पोर्ट {PORT} पर चालू हो गया है "
+        f"(Base URL: {G4F_BASE_URL}, API Key: {'Yes' if G4F_API_KEY else 'No'}, Free Providers: {len(FREE_PROVIDERS)})..."
+    )
     app.run()
